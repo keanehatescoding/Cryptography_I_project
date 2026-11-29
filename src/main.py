@@ -292,16 +292,38 @@ def send_enc_file():
     if not all(k in data for k in required):
         return {"success": False, "error": "missing fields"}, 400
 
+    # Validate field types
+    if not isinstance(data["recipient"], str) or not data["recipient"].strip():
+        return {"success": False, "error": "invalid recipient"}, 400
+    if not isinstance(data["filename"], str) or not data["filename"].strip():
+        return {"success": False, "error": "invalid filename"}, 400
+    for b64_field in ("encrypted_file", "wrapped_key_for_recipient", "nonce"):
+        if not isinstance(data[b64_field], str) or not data[b64_field].strip():
+            return {"success": False, "error": f"invalid {b64_field}"}, 400
+
     if not Users.query.filter_by(username=data["recipient"]).first():
         return {"success": False, "error": "recipient not found"}, 404
     if current_user.username == data["recipient"]:
         return {"success": False, "error": "cannot send file to yourself"}, 400
+
+    # Validate base64-encoded payloads
+    try:
+        encrypted_bytes = base64.b64decode(data["encrypted_file"], validate=True)
+        base64.b64decode(data["wrapped_key_for_recipient"], validate=True)
+        base64.b64decode(data["nonce"], validate=True)
+    except Exception:
+        return {"success": False, "error": "invalid base64 payload"}, 400
+    if not encrypted_bytes:
+        return {"success": False, "error": "empty encrypted file"}, 400
+
     stored = secure_filename(
         f"{current_user.username}_{data['filename']}__{os.urandom(8).hex()}.enc"
     )
+    if not stored:
+        return {"success": False, "error": "invalid filename"}, 400
     path = os.path.join(app.config["ENCRYPTED_STORAGE"], stored)
     with open(path, "wb") as f:
-        f.write(base64.b64decode(data["encrypted_file"]))
+        f.write(encrypted_bytes)
 
     encrypted_files_col.insert_one(
         {
@@ -385,6 +407,19 @@ def publish_reusable_aes_key():
     if not all(k in data for k in required):
         return {"success": False, "error": "missing fields"}, 400
 
+    if not isinstance(data["recipient"], str) or not data["recipient"].strip():
+        return {"success": False, "error": "invalid recipient"}, 400
+    for b64_field in ("wrapped_for_sender", "wrapped_for_recipient"):
+        if not isinstance(data[b64_field], str) or not data[b64_field].strip():
+            return {"success": False, "error": f"invalid {b64_field}"}, 400
+
+    # Validate base64-encoded wrapped keys
+    try:
+        base64.b64decode(data["wrapped_for_sender"], validate=True)
+        base64.b64decode(data["wrapped_for_recipient"], validate=True)
+    except Exception:
+        return {"success": False, "error": "invalid base64 payload"}, 400
+
     if current_user.username == data["recipient"]:
         return {"success": False, "error": "Cannot publish a key for yourself"}, 400
     aes_keys_col.update_one(
@@ -443,16 +478,20 @@ def delete():
 @app.route("/get_encrypted_file/<stored_filename>")
 @login_required
 def get_encrypted_file(stored_filename):
+    # Sanitize the user-supplied filename to prevent path traversal.
+    safe_name = secure_filename(stored_filename)
+    if not safe_name or safe_name != stored_filename:
+        return {"success": False, "error": "File not found or access denied"}, 404
     try:
         # Verify the file belongs to current user
         file_doc = encrypted_files_col.find_one(
-            {"stored_file": stored_filename, "recipient": current_user.username}
+            {"stored_file": safe_name, "recipient": current_user.username}
         )
 
         if not file_doc:
             return {"success": False, "error": "File not found or access denied"}, 404
 
-        file_path = os.path.join(app.config["ENCRYPTED_STORAGE"], stored_filename)
+        file_path = os.path.join(app.config["ENCRYPTED_STORAGE"], safe_name)
         if not os.path.exists(file_path):
             return {"success": False, "error": "File not found on disk"}, 404
 
@@ -463,7 +502,7 @@ def get_encrypted_file(stored_filename):
 
     except Exception as e:
         app.logger.error(f"Get encrypted file error: {e}")
-        return {"success": False, "error": str(e)}, 500
+        return {"success": False, "error": "Failed to retrieve file"}, 500
 
 
 @app.route("/inbox")
