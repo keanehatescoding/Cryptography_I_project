@@ -178,8 +178,10 @@
 
 	function escape(str) {
 		const div = document.createElement('div');
-		div.textContent = str;
-		return div.innerHTML;
+		div.textContent = str == null ? '' : String(str);
+		return div.innerHTML
+			.replace(/"/g, '&quot;')
+			.replace(/'/g, '&#39;');
 	}
 
 	// === PRIVATE KEY FILE INPUT HANDLER ===
@@ -273,8 +275,8 @@
 						<h3>${escape(file.filename)}</h3>
 						<div class="meta">From: <strong>${escape(file.sender)}</strong> • ${date}</div>
 						<div class="actions">
-							<a href="${url}" download="${file.filename}">
-								<button>Download ${file.filename}</button>
+							<a href="${url}" download="${escape(file.filename)}">
+								<button>Download ${escape(file.filename)}</button>
 							</a>
 						</div>
 					</div>`;
