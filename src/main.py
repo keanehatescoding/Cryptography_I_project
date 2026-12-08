@@ -441,6 +441,16 @@ def publish_reusable_aes_key():
 def delete():
     form = DeleteAccountForm()
     if form.validate_on_submit():
+        # Re-authenticate before permanently deleting the account.
+        if form.username.data != current_user.username:
+            flash("Username does not match your account", "error")
+            return redirect(url_for("delete"))
+
+        user = Users.query.get(current_user.id)
+        if not check_password_hash(user.password, form.password.data):
+            flash("Incorrect password", "error")
+            return redirect(url_for("delete"))
+
         # Delete public key
         pub_key = os.path.join(
             app.config["UPLOAD_FOLDER"], f"{current_user.username}.pub"
@@ -463,7 +473,6 @@ def delete():
         aes_keys_col.delete_many({"recipient": current_user.username})
         encrypted_files_col.delete_many({"sender": current_user.username})
         encrypted_files_col.delete_many({"recipient": current_user.username})
-        user = Users.query.get(current_user.id)
 
         db.session.delete(user)
         db.session.commit()
