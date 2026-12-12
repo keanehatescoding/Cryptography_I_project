@@ -16,7 +16,15 @@ function showStatus(message, type = 'info') {
 }
 
 function arrayBufferToBase64(buffer) {
-	return btoa(String.fromCharCode(...new Uint8Array(buffer)));
+	const bytes = new Uint8Array(buffer);
+	// Encode in chunks: spreading a large array into fromCharCode exceeds
+	// the engine's argument limit and throws for anything but tiny files.
+	const chunkSize = 0x8000;
+	let binary = '';
+	for (let i = 0; i < bytes.length; i += chunkSize) {
+		binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+	}
+	return btoa(binary);
 }
 function base64ToArrayBuffer(base64) {
 	const binary = atob(base64);
