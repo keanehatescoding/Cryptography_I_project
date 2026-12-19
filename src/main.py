@@ -275,7 +275,6 @@ def show_send_file():
 
 
 @app.route("/send_file", methods=["POST"])
-@csrf.exempt
 @login_required
 def send_enc_file():
     data = request.get_json(silent=True)
@@ -397,7 +396,6 @@ def get_reusable_key():
 
 @app.route("/publish_reusable_aes_key", methods=["POST"])
 @login_required
-@csrf.exempt
 def publish_reusable_aes_key():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
