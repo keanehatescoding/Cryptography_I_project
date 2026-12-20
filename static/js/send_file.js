@@ -15,6 +15,11 @@ function showStatus(message, type = 'info') {
 	}
 }
 
+function csrfToken() {
+	const meta = document.querySelector('meta[name="csrf-token"]');
+	return meta ? meta.getAttribute('content') : '';
+}
+
 function arrayBufferToBase64(buffer) {
 	const bytes = new Uint8Array(buffer);
 	// Encode in chunks: spreading a large array into fromCharCode exceeds
@@ -140,15 +145,19 @@ form.addEventListener('submit', async e => {
 			wrappedForSenderB64 = arrayBufferToBase64(encSender);
 
 			// Publish the wrapped keys
-			await fetch("/publish_reusable_aes_key", {
+			const publishResp = await fetch("/publish_reusable_aes_key", {
 				method: "POST",
-				headers: { "Content-Type": "application/json" },
+				headers: { "Content-Type": "application/json", "X-CSRFToken": csrfToken() },
 				body: JSON.stringify({
 					recipient,
 					wrapped_for_sender: wrappedForSenderB64,
 					wrapped_for_recipient: wrappedForRecipientB64
 				})
 			});
+			const publishResult = await publishResp.json().catch(() => ({}));
+			if (!publishResp.ok || !publishResult.success) {
+				throw new Error(publishResult.error || "Failed to publish encryption key");
+			}
 		}
 
 		// STEP 2: Encrypt file with AES key (whether new or decrypted)
@@ -162,7 +171,7 @@ form.addEventListener('submit', async e => {
 		// STEP 3: Send
 		const sendResp = await fetch("/send_file", {
 			method: "POST",
-			headers: { "Content-Type": "application/json" },
+			headers: { "Content-Type": "application/json", "X-CSRFToken": csrfToken() },
 			body: JSON.stringify({
 				recipient,
 				filename: file.name,
