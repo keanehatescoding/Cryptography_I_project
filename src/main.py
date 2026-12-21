@@ -39,6 +39,7 @@ from Forms import (
     UpdatePasswordForm,
     UpdatePublicKeyForm,
 )
+from keys import InvalidPublicKey, validate_public_key_pem
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
@@ -101,6 +102,21 @@ class Users(UserMixin, db.Model):
     password = db.Column(db.String(255), nullable=False)
 
 
+def read_uploaded_public_key(file_storage):
+    """Read and validate an uploaded public key, returning SPKI PEM text."""
+    max_size = app.config["MAX_PUBLIC_KEY_SIZE"]
+    # Read one byte past the limit so oversized uploads are detected without
+    # buffering the whole file.
+    return validate_public_key_pem(file_storage.read(max_size + 1), max_size)
+
+
+def write_public_key(username, public_key_pem):
+    filename = secure_filename(f"{username}.pub")
+    public_key_path = os.path.join(app.config["UPLOAD_FOLDER"], filename)
+    with open(public_key_path, "w") as f:
+        f.write(public_key_pem)
+
+
 @login_manager.user_loader
 def load_user(user_id):
     return Users.query.get(int(user_id))
@@ -132,21 +148,23 @@ def register():
                 flash("Username already taken", "error")
                 return redirect(url_for("register"))
 
+            try:
+                public_key_pem = read_uploaded_public_key(form.public_key.data)
+            except InvalidPublicKey as e:
+                flash(str(e), "error")
+                return render_template("register.html", form=form)
+
             new_user = Users(
                 username=form.username.data,
                 password=generate_password_hash(form.password.data),
             )
-            public_key_file = form.public_key.data
-            public_key_content = public_key_file.read().decode("utf-8")
-
-            filename = secure_filename(f"{new_user.username}.pub")
-            public_key_path = os.path.join(app.config["UPLOAD_FOLDER"], filename)
-
-            with open(public_key_path, "w") as f:
-                f.write(public_key_content)
-
             db.session.add(new_user)
             db.session.commit()
+
+            # Only write the key once the username is ours; writing first would
+            # let a registration that loses a race on the unique username
+            # overwrite the existing user's public key.
+            write_public_key(new_user.username, public_key_pem)
 
             flash("Registration successful", "success")
             return redirect(url_for("login"))
@@ -247,16 +265,13 @@ def update_pk():
             return redirect(url_for("update_pk"))
 
         try:
-            # Read and validate the public key content
-            public_key_file = form.public_key.data
-            public_key_content = public_key_file.read().decode("utf-8")
+            public_key_pem = read_uploaded_public_key(form.public_key.data)
+        except InvalidPublicKey as e:
+            flash(str(e), "error")
+            return redirect(url_for("update_pk"))
 
-            # Save the public key
-            filename = secure_filename(current_user.username + ".pub")
-            public_key_path = os.path.join(app.config["UPLOAD_FOLDER"], filename)
-
-            with open(public_key_path, "w") as f:
-                f.write(public_key_content)
+        try:
+            write_public_key(current_user.username, public_key_pem)
 
             flash("Public key updated successfully!", "success")
             return redirect(url_for("dashboard"))
@@ -457,9 +472,18 @@ def delete():
         if os.path.exists(pub_key):
             os.remove(pub_key)
 
-        # Get encrypted files BEFORE deleting from DB
+        # Get encrypted files BEFORE deleting from DB. Include files sent *to*
+        # this user too: their metadata is deleted below, so leaving the
+        # ciphertext on disk would orphan it with nothing referencing it.
         encrypted_files = list(
-            encrypted_files_col.find({"sender": current_user.username})
+            encrypted_files_col.find(
+                {
+                    "$or": [
+                        {"sender": current_user.username},
+                        {"recipient": current_user.username},
+                    ]
+                }
+            )
         )
         # delete encrypted files
         for f in encrypted_files:
