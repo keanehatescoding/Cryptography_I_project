@@ -169,7 +169,7 @@ def test_delete_account_tolerates_concurrently_removed_file(
     assert not user_exists(app, "alice")
 
 
-def test_delete_account_removes_metadata_before_files(
+def test_delete_account_retries_after_failed_unlink(
     app, client, rsa2048, monkeypatch
 ):
     register(client, "alice", public_pem(rsa2048))
@@ -183,8 +183,22 @@ def test_delete_account_removes_metadata_before_files(
             raise PermissionError("cannot unlink")
         real_remove(target)
 
-    monkeypatch.setattr(main.os, "remove", fail_on_ciphertext)
-    with pytest.raises(PermissionError):
-        delete_account(client)
+    with monkeypatch.context() as m:
+        m.setattr(main.os, "remove", fail_on_ciphertext)
+        with pytest.raises(PermissionError):
+            delete_account(client)
+    assert main.encrypted_files_col.count_documents({}) == 1
+    assert user_exists(app, "alice")
+
+    assert delete_account(client).status_code == 302
+    assert not os.path.exists(path)
     assert main.encrypted_files_col.count_documents({}) == 0
-    assert os.path.exists(path)
+    assert not user_exists(app, "alice")
+
+
+def test_underscore_usernames_do_not_share_public_keys(app, client, rsa2048):
+    other = public_pem(rsa_key(2048))
+    register(client, "alice", public_pem(rsa2048))
+    register(client, "_alice", other)
+    assert client.get("/uploads/public_keys/alice.pub").data == public_pem(rsa2048)
+    assert client.get("/uploads/public_keys/_alice.pub").data == other

@@ -110,10 +110,14 @@ def read_uploaded_public_key(file_storage):
     return validate_public_key_pem(file_storage.read(max_size + 1), max_size)
 
 
+def public_key_path(username):
+    # Not secure_filename(): it strips leading underscores, which would map
+    # "_alice" onto alice's key. USERNAME_REGEX already excludes separators.
+    return os.path.join(app.config["UPLOAD_FOLDER"], f"{username}.pub")
+
+
 def write_public_key(username, public_key_pem):
-    filename = secure_filename(f"{username}.pub")
-    public_key_path = os.path.join(app.config["UPLOAD_FOLDER"], filename)
-    with open(public_key_path, "w") as f:
+    with open(public_key_path(username), "w") as f:
         f.write(public_key_pem)
 
 
@@ -179,12 +183,7 @@ def register():
                 # The user row is already committed, so rollback() can't undo
                 # it. Remove any partial key, then the account.
                 try:
-                    remove_if_exists(
-                        os.path.join(
-                            app.config["UPLOAD_FOLDER"],
-                            secure_filename(f"{new_user.username}.pub"),
-                        )
-                    )
+                    remove_if_exists(public_key_path(new_user.username))
                 except OSError as cleanup_error:
                     app.logger.error(f"Failed to remove partial key: {cleanup_error}")
                 try:
@@ -421,7 +420,8 @@ def check_files():
 
 @app.route("/uploads/public_keys/<filename>")
 def serve_public_key(filename):
-    return send_from_directory(app.config["UPLOAD_FOLDER"], secure_filename(filename))
+    # send_from_directory rejects paths that escape the folder.
+    return send_from_directory(app.config["UPLOAD_FOLDER"], filename)
 
 
 @app.route("/get_reusable_aes_key")
@@ -501,10 +501,7 @@ def delete():
             return redirect(url_for("delete"))
 
         # Delete public key
-        pub_key = os.path.join(
-            app.config["UPLOAD_FOLDER"], f"{current_user.username}.pub"
-        )
-        remove_if_exists(pub_key)
+        remove_if_exists(public_key_path(current_user.username))
 
         # Get encrypted files BEFORE deleting from DB. Include files sent *to*
         # this user too: their metadata is deleted below, so leaving the
@@ -519,18 +516,19 @@ def delete():
                 }
             )
         )
-        aes_keys_col.delete_many({"sender": current_user.username})
-        aes_keys_col.delete_many({"recipient": current_user.username})
-        encrypted_files_col.delete_many({"sender": current_user.username})
-        encrypted_files_col.delete_many({"recipient": current_user.username})
-
-        # Unlink only after the metadata is gone, so a failure part-way leaves
-        # unused files on disk rather than inbox entries that can't download.
+        # Drop each file's metadata only after its ciphertext is gone, so a
+        # failed unlink keeps the record and retrying the deletion finds it.
         # The other party may be deleting the same files concurrently.
         for f in encrypted_files:
             remove_if_exists(
                 os.path.join(app.config["ENCRYPTED_STORAGE"], f["stored_file"])
             )
+            encrypted_files_col.delete_one({"_id": f["_id"]})
+
+        aes_keys_col.delete_many({"sender": current_user.username})
+        aes_keys_col.delete_many({"recipient": current_user.username})
+        encrypted_files_col.delete_many({"sender": current_user.username})
+        encrypted_files_col.delete_many({"recipient": current_user.username})
 
         db.session.delete(user)
         db.session.commit()
