@@ -39,6 +39,7 @@ from Forms import (
     UpdatePasswordForm,
     UpdatePublicKeyForm,
 )
+from keys import InvalidPublicKey, validate_public_key_pem
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
@@ -101,6 +102,33 @@ class Users(UserMixin, db.Model):
     password = db.Column(db.String(255), nullable=False)
 
 
+def read_uploaded_public_key(file_storage):
+    """Read and validate an uploaded public key, returning SPKI PEM text."""
+    max_size = app.config["MAX_PUBLIC_KEY_SIZE"]
+    # Read one byte past the limit so oversized uploads are detected without
+    # buffering the whole file.
+    return validate_public_key_pem(file_storage.read(max_size + 1), max_size)
+
+
+def public_key_path(username):
+    # Not secure_filename(): it strips leading underscores, which would map
+    # "_alice" onto alice's key. USERNAME_REGEX already excludes separators.
+    return os.path.join(app.config["UPLOAD_FOLDER"], f"{username}.pub")
+
+
+def write_public_key(username, public_key_pem):
+    with open(public_key_path(username), "w") as f:
+        f.write(public_key_pem)
+
+
+def remove_if_exists(path):
+    """Delete a file, tolerating one that is already gone."""
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
 @login_manager.user_loader
 def load_user(user_id):
     return Users.query.get(int(user_id))
@@ -132,21 +160,46 @@ def register():
                 flash("Username already taken", "error")
                 return redirect(url_for("register"))
 
+            try:
+                public_key_pem = read_uploaded_public_key(form.public_key.data)
+            except InvalidPublicKey as e:
+                flash(str(e), "error")
+                return render_template("register.html", form=form)
+
             new_user = Users(
                 username=form.username.data,
                 password=generate_password_hash(form.password.data),
             )
-            public_key_file = form.public_key.data
-            public_key_content = public_key_file.read().decode("utf-8")
-
-            filename = secure_filename(f"{new_user.username}.pub")
-            public_key_path = os.path.join(app.config["UPLOAD_FOLDER"], filename)
-
-            with open(public_key_path, "w") as f:
-                f.write(public_key_content)
-
             db.session.add(new_user)
             db.session.commit()
+
+            # Only write the key once the username is ours; writing first would
+            # let a registration that loses a race on the unique username
+            # overwrite the existing user's public key.
+            try:
+                write_public_key(new_user.username, public_key_pem)
+            except Exception as e:
+                app.logger.error(f"Failed to save public key: {e}")
+                # The user row is already committed, so rollback() can't undo
+                # it. Remove any partial key, then the account.
+                try:
+                    remove_if_exists(public_key_path(new_user.username))
+                except OSError as cleanup_error:
+                    app.logger.error(f"Failed to remove partial key: {cleanup_error}")
+                try:
+                    db.session.delete(new_user)
+                    db.session.commit()
+                except Exception as cleanup_error:
+                    db.session.rollback()
+                    app.logger.error(f"Failed to remove new account: {cleanup_error}")
+                    flash(
+                        "Your account was created, but the public key was not saved. "
+                        "Log in and update your public key.",
+                        "error",
+                    )
+                    return redirect(url_for("login"))
+                flash("Registration failed", "error")
+                return render_template("register.html", form=form)
 
             flash("Registration successful", "success")
             return redirect(url_for("login"))
@@ -247,16 +300,13 @@ def update_pk():
             return redirect(url_for("update_pk"))
 
         try:
-            # Read and validate the public key content
-            public_key_file = form.public_key.data
-            public_key_content = public_key_file.read().decode("utf-8")
+            public_key_pem = read_uploaded_public_key(form.public_key.data)
+        except InvalidPublicKey as e:
+            flash(str(e), "error")
+            return redirect(url_for("update_pk"))
 
-            # Save the public key
-            filename = secure_filename(current_user.username + ".pub")
-            public_key_path = os.path.join(app.config["UPLOAD_FOLDER"], filename)
-
-            with open(public_key_path, "w") as f:
-                f.write(public_key_content)
+        try:
+            write_public_key(current_user.username, public_key_pem)
 
             flash("Public key updated successfully!", "success")
             return redirect(url_for("dashboard"))
@@ -370,7 +420,8 @@ def check_files():
 
 @app.route("/uploads/public_keys/<filename>")
 def serve_public_key(filename):
-    return send_from_directory(app.config["UPLOAD_FOLDER"], secure_filename(filename))
+    # send_from_directory rejects paths that escape the folder.
+    return send_from_directory(app.config["UPLOAD_FOLDER"], filename)
 
 
 @app.route("/get_reusable_aes_key")
@@ -450,22 +501,29 @@ def delete():
             return redirect(url_for("delete"))
 
         # Delete public key
-        pub_key = os.path.join(
-            app.config["UPLOAD_FOLDER"], f"{current_user.username}.pub"
-        )
-        # If the public_key exists then delete the file
-        if os.path.exists(pub_key):
-            os.remove(pub_key)
+        remove_if_exists(public_key_path(current_user.username))
 
-        # Get encrypted files BEFORE deleting from DB
+        # Get encrypted files BEFORE deleting from DB. Include files sent *to*
+        # this user too: their metadata is deleted below, so leaving the
+        # ciphertext on disk would orphan it with nothing referencing it.
         encrypted_files = list(
-            encrypted_files_col.find({"sender": current_user.username})
+            encrypted_files_col.find(
+                {
+                    "$or": [
+                        {"sender": current_user.username},
+                        {"recipient": current_user.username},
+                    ]
+                }
+            )
         )
-        # delete encrypted files
+        # Drop each file's metadata only after its ciphertext is gone, so a
+        # failed unlink keeps the record and retrying the deletion finds it.
+        # The other party may be deleting the same files concurrently.
         for f in encrypted_files:
-            path = os.path.join(app.config["ENCRYPTED_STORAGE"], f["stored_file"])
-            if os.path.exists(path):
-                os.remove(path)
+            remove_if_exists(
+                os.path.join(app.config["ENCRYPTED_STORAGE"], f["stored_file"])
+            )
+            encrypted_files_col.delete_one({"_id": f["_id"]})
 
         aes_keys_col.delete_many({"sender": current_user.username})
         aes_keys_col.delete_many({"recipient": current_user.username})
