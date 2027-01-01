@@ -2,6 +2,8 @@ import datetime
 import io
 import os
 
+import pytest
+
 import main
 from conftest import PASSWORD, login, private_pem, public_pem, register, rsa_key
 
@@ -110,3 +112,79 @@ def test_delete_account_removes_sent_and_received_files(app, client, rsa2048):
     assert not os.path.exists(received)
     assert os.path.exists(unrelated)
     assert main.encrypted_files_col.count_documents({}) == 1
+
+
+def failing_key_write(username, public_key_pem):
+    with open(os.path.join(main.app.config["UPLOAD_FOLDER"], f"{username}.pub"), "w") as f:
+        f.write(public_key_pem[:20])
+    raise OSError("disk full")
+
+
+def test_register_key_write_failure_removes_account(app, client, rsa2048, monkeypatch):
+    with monkeypatch.context() as m:
+        m.setattr(main, "write_public_key", failing_key_write)
+        resp = register(client, "alice", public_pem(rsa2048))
+    assert b"Registration failed" in resp.data
+    assert not user_exists(app, "alice")
+    assert not os.path.exists(key_path(app, "alice"))
+    # The username is free to retry.
+    assert register(client, "alice", public_pem(rsa2048)).status_code == 302
+    assert user_exists(app, "alice")
+
+
+def test_register_failed_cleanup_explains_recovery(app, client, rsa2048, monkeypatch):
+    def fail(*args):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(main, "write_public_key", failing_key_write)
+    monkeypatch.setattr(main.db.session, "delete", fail)
+    resp = register(client, "alice", public_pem(rsa2048))
+    assert resp.headers["Location"].endswith("/login")
+    assert user_exists(app, "alice")
+    assert b"update your public key" in client.get("/login").data
+
+
+def delete_account(client):
+    return client.post(
+        "/delete_account",
+        data={"username": "alice", "password": PASSWORD, "confirm": PASSWORD},
+    )
+
+
+def test_delete_account_tolerates_concurrently_removed_file(
+    app, client, rsa2048, monkeypatch
+):
+    register(client, "alice", public_pem(rsa2048))
+    path = store_file(app, "bob", "alice")
+    login(client, "alice")
+    real_remove = os.remove
+
+    def removed_by_someone_else(target):
+        real_remove(target)
+        if target == path:
+            real_remove(target)  # raises FileNotFoundError
+
+    monkeypatch.setattr(main.os, "remove", removed_by_someone_else)
+    assert delete_account(client).status_code == 302
+    assert not user_exists(app, "alice")
+
+
+def test_delete_account_removes_metadata_before_files(
+    app, client, rsa2048, monkeypatch
+):
+    register(client, "alice", public_pem(rsa2048))
+    path = store_file(app, "bob", "alice")
+    login(client, "alice")
+    real_remove = os.remove
+
+    def fail_on_ciphertext(target):
+        if target == path:
+            # TESTING=True propagates this out of the request.
+            raise PermissionError("cannot unlink")
+        real_remove(target)
+
+    monkeypatch.setattr(main.os, "remove", fail_on_ciphertext)
+    with pytest.raises(PermissionError):
+        delete_account(client)
+    assert main.encrypted_files_col.count_documents({}) == 0
+    assert os.path.exists(path)

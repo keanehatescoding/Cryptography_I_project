@@ -117,6 +117,14 @@ def write_public_key(username, public_key_pem):
         f.write(public_key_pem)
 
 
+def remove_if_exists(path):
+    """Delete a file, tolerating one that is already gone."""
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
 @login_manager.user_loader
 def load_user(user_id):
     return Users.query.get(int(user_id))
@@ -164,7 +172,35 @@ def register():
             # Only write the key once the username is ours; writing first would
             # let a registration that loses a race on the unique username
             # overwrite the existing user's public key.
-            write_public_key(new_user.username, public_key_pem)
+            try:
+                write_public_key(new_user.username, public_key_pem)
+            except Exception as e:
+                app.logger.error(f"Failed to save public key: {e}")
+                # The user row is already committed, so rollback() can't undo
+                # it. Remove any partial key, then the account.
+                try:
+                    remove_if_exists(
+                        os.path.join(
+                            app.config["UPLOAD_FOLDER"],
+                            secure_filename(f"{new_user.username}.pub"),
+                        )
+                    )
+                except OSError as cleanup_error:
+                    app.logger.error(f"Failed to remove partial key: {cleanup_error}")
+                try:
+                    db.session.delete(new_user)
+                    db.session.commit()
+                except Exception as cleanup_error:
+                    db.session.rollback()
+                    app.logger.error(f"Failed to remove new account: {cleanup_error}")
+                    flash(
+                        "Your account was created, but the public key was not saved. "
+                        "Log in and update your public key.",
+                        "error",
+                    )
+                    return redirect(url_for("login"))
+                flash("Registration failed", "error")
+                return render_template("register.html", form=form)
 
             flash("Registration successful", "success")
             return redirect(url_for("login"))
@@ -468,9 +504,7 @@ def delete():
         pub_key = os.path.join(
             app.config["UPLOAD_FOLDER"], f"{current_user.username}.pub"
         )
-        # If the public_key exists then delete the file
-        if os.path.exists(pub_key):
-            os.remove(pub_key)
+        remove_if_exists(pub_key)
 
         # Get encrypted files BEFORE deleting from DB. Include files sent *to*
         # this user too: their metadata is deleted below, so leaving the
@@ -485,16 +519,18 @@ def delete():
                 }
             )
         )
-        # delete encrypted files
-        for f in encrypted_files:
-            path = os.path.join(app.config["ENCRYPTED_STORAGE"], f["stored_file"])
-            if os.path.exists(path):
-                os.remove(path)
-
         aes_keys_col.delete_many({"sender": current_user.username})
         aes_keys_col.delete_many({"recipient": current_user.username})
         encrypted_files_col.delete_many({"sender": current_user.username})
         encrypted_files_col.delete_many({"recipient": current_user.username})
+
+        # Unlink only after the metadata is gone, so a failure part-way leaves
+        # unused files on disk rather than inbox entries that can't download.
+        # The other party may be deleting the same files concurrently.
+        for f in encrypted_files:
+            remove_if_exists(
+                os.path.join(app.config["ENCRYPTED_STORAGE"], f["stored_file"])
+            )
 
         db.session.delete(user)
         db.session.commit()
