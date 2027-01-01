@@ -202,3 +202,9 @@ def test_underscore_usernames_do_not_share_public_keys(app, client, rsa2048):
     register(client, "_alice", other)
     assert client.get("/uploads/public_keys/alice.pub").data == public_pem(rsa2048)
     assert client.get("/uploads/public_keys/_alice.pub").data == other
+
+
+def test_register_rejects_username_with_trailing_newline(app, client, rsa2048):
+    resp = register(client, "alice\n", public_pem(rsa2048))
+    assert resp.status_code == 200
+    assert not user_exists(app, "alice\n")

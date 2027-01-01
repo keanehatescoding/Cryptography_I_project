@@ -6,7 +6,7 @@ from wtforms import PasswordField, StringField, SubmitField
 from wtforms.validators import DataRequired, EqualTo, Length, Regexp, ValidationError
 
 # Constants
-USERNAME_REGEX = r"^[a-zA-Z0-9_]+$"
+USERNAME_REGEX = r"^[a-zA-Z0-9_]+\Z"
 USERNAME_MESSAGE = "Only letters, numbers, and underscores allowed."
 
 
