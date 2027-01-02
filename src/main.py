@@ -209,10 +209,13 @@ def logout():
 # --------------- UPDATE PASSWORD ----------------------
 @app.route("/update_password", methods=["GET", "POST"])
 @login_required
-@limiter.limit("5/hour")
+@limiter.limit("5/hour", methods=["POST"])
 def update_password():
     form = UpdatePasswordForm()
     if form.validate_on_submit():
+        if form.username.data != current_user.username:
+            flash("Username does not match your account", "error")
+            return redirect(url_for("update_password"))
         try:
             user = Users.query.get(current_user.id)
             if not check_password_hash(user.password, form.oldpass.data):
@@ -223,8 +226,15 @@ def update_password():
             flash("Password updated!", "success")
             return redirect(url_for("dashboard"))
         except Exception as e:
-            app.logger.error(f"Failed to updated password {e}")
+            app.logger.error(f"Failed to update password: {e}")
             db.session.rollback()
+            flash("Failed to update password", "error")
+            return redirect(url_for("update_password"))
+
+    if form.errors:
+        for field, errors in form.errors.items():
+            for error in errors:
+                flash(f"{field}: {error}", "error")
 
     return render_template("update_password.html", form=form)
 
