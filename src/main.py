@@ -209,7 +209,7 @@ def logout():
 # --------------- UPDATE PASSWORD ----------------------
 @app.route("/update_password", methods=["GET", "POST"])
 @login_required
-@limiter.limit("5/hour")
+@limiter.limit("5/hour", methods=["POST"])
 def update_password():
     form = UpdatePasswordForm()
     if form.validate_on_submit():
